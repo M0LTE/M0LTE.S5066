@@ -84,6 +84,49 @@ public class InputSchedulerTests
         s.TakeNext(100, out _)!.T.Should().Be(100);
     }
 
+    [Fact]
+    public void Nothing_is_pending_in_an_empty_scheduler()
+    {
+        new InputScheduler().HasPending(1_000_000).Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_queued_input_is_pending_and_peeking_does_not_take_it()
+    {
+        var s = new InputScheduler();
+        s.Post(InputClass.Modem, t => new BurstStarted(t), 10);
+
+        s.HasPending(10).Should().BeTrue();
+        s.HasPending(10).Should().BeTrue("peeking takes nothing");
+        Kinds(s, 10).Should().Equal("BurstStarted");
+        s.HasPending(10).Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_timer_is_pending_from_its_deadline_and_peeking_does_not_take_it()
+    {
+        var s = new InputScheduler();
+        Start(s, 0, TimerName.Of(TimerKind.CsmaLbtWait), 30);
+
+        s.HasPending(29).Should().BeFalse();
+        s.HasPending(30).Should().BeTrue();
+        s.HasPending(30).Should().BeTrue("peeking takes nothing");
+        s.RunningTimers.Should().Be(1);
+        Kinds(s, 30).Should().Equal("TimerExpired");
+        s.HasPending(30).Should().BeFalse();
+    }
+
+    [Fact]
+    public void A_cancelled_timer_is_not_pending()
+    {
+        var s = new InputScheduler();
+        TimerName x = TimerName.Of(TimerKind.CsmaLbtWait);
+        Start(s, 0, x, 30);
+        s.Apply(new TimerCancel(x));
+
+        s.HasPending(100).Should().BeFalse();
+    }
+
     private static void Start(InputScheduler s, long at, TimerName name, long ms)
     {
         s.Post(InputClass.Config, t => new ConfigInput(t, null!), at);

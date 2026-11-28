@@ -33,6 +33,14 @@ public sealed record NodeHostOptions
     public StationStatus? Status { get; init; }
 
     /// <summary>
+    /// The clock the host reads: the epoch, host time (<see cref="NodeHost.Now"/>) and the loop's wait
+    /// for the next timer. Null is <see cref="TimeProvider.System"/>. A host that drives a fake clock
+    /// by hand uses <see cref="NodeHost.Waiting"/> and <see cref="NodeHost.Idle"/> to know when the
+    /// loop has gone as far as it can.
+    /// </summary>
+    public TimeProvider? Time { get; init; }
+
+    /// <summary>
     /// The interp S-0029 write bound. Fixed in production at <see cref="SisServer.DefaultWriteBound"/>;
     /// tests shorten it.
     /// </summary>
@@ -63,12 +71,14 @@ public sealed class NodeHost : IAsyncDisposable
     private readonly object _gate = new();
     private readonly SemaphoreSlim _wake = new(0);
     private readonly CancellationTokenSource _stop = new();
+    private readonly TimeProvider _time;
     private readonly long _startTimestamp;
     private readonly long _offsetMs;
     private Node _node;
     private SisServer? _server;
     private Task? _loop;
     private bool _shutdownRequested;
+    private bool _waiting;   // guarded by _gate
     private TaskCompletionSource? _shutdownDone;
     private readonly HostTrace? _trace;
 
@@ -90,8 +100,9 @@ public sealed class NodeHost : IAsyncDisposable
         _modem = modem;
         LogWarnings(config);
 
-        DateTimeOffset utc = TimeProvider.System.GetUtcNow();
-        _startTimestamp = TimeProvider.System.GetTimestamp();
+        _time = _options.Time ?? TimeProvider.System;
+        DateTimeOffset utc = _time.GetUtcNow();
+        _startTimestamp = _time.GetTimestamp();
         var second = new DateTimeOffset(utc.Year, utc.Month, utc.Day, utc.Hour, utc.Minute, utc.Second, TimeSpan.Zero);
         _offsetMs = (long)(utc - second).TotalMilliseconds;
         Epoch = second;
@@ -179,7 +190,49 @@ public sealed class NodeHost : IAsyncDisposable
     public event Action<CoreOutput>? OutputProduced;
 
     /// <summary>Host time now: ms since <see cref="Epoch"/>.</summary>
-    public long Now => _offsetMs + (long)TimeProvider.System.GetElapsedTime(_startTimestamp).TotalMilliseconds;
+    public long Now => _offsetMs + (long)_time.GetElapsedTime(_startTimestamp).TotalMilliseconds;
+
+    /// <summary>
+    /// Raised on the loop when it is about to wait, after the wake timer for the next deadline is
+    /// armed: the argument is that deadline in host milliseconds (<see cref="Now"/> units), or null when
+    /// no timer runs. It is raised again each time the loop waits again, which may be more often than
+    /// the host's own inputs (a spurious wake just goes round). Keep handlers short and never call back
+    /// into the host from one, other than reading <see cref="Idle"/>.
+    /// </summary>
+    public event Action<long?>? Waiting;
+
+    /// <summary>
+    /// True only when the loop is in its wait and the scheduler holds nothing due at <see cref="Now"/>:
+    /// no queued input and no timer at or before now. For a host that drives a fake clock by hand; read
+    /// it after <see cref="Waiting"/>, then advance the clock.
+    /// </summary>
+    /// <remarks>
+    /// Why it never reads true while work is pending. It is read under the lock <c>Post</c> takes, and
+    /// the loop sets and clears <c>_waiting</c> under it. Work can be pending in three ways, and each
+    /// makes the read false. (1) An input posted but not yet taken: <c>Post</c> enqueues under the
+    /// lock, so the read sees a non-empty queue whether the loop is yet to wait, waiting or waking. A
+    /// post racing the loop's last look (the loop found nothing, then the post lands, then the loop
+    /// sets <c>_waiting</c>) leaves the queue non-empty and the wake signal released, so the read is
+    /// false and the wait returns at once. (2) A timer fallen due: the read compares each deadline with
+    /// the clock at the moment of the read, so advancing the clock past a deadline makes it false before
+    /// the wake timer's callback has even run, and it stays false until the loop has taken the expiry
+    /// (taking happens under the lock). (3) A deadline that falls due between the loop reading the
+    /// clock and arming its wake timer: the loop re-reads the clock after arming and releases the wake
+    /// signal itself if the deadline has passed, so the wait cannot be lost. Idle is false while the
+    /// loop is running (<c>_waiting</c> is cleared on waking, before anything is handled) and after
+    /// shutdown is requested. It can read false when nothing is pending (a spurious wake, the loop
+    /// going round): that is the safe direction.
+    /// </remarks>
+    public bool Idle
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _waiting && !_shutdownRequested && !_scheduler.HasPending(Now);
+            }
+        }
+    }
 
     /// <summary>
     /// Refuses a configuration a hosted node would accept and then stop on (issue #83). The core reads
@@ -434,14 +487,48 @@ public sealed class NodeHost : IAsyncDisposable
                 return;
             }
 
-            int waitMs = next is long d ? (int)Math.Clamp(d - now, 1, int.MaxValue) : Timeout.Infinite;
+            // The wait is a timer on the host's clock that releases the wake signal, then an untimed
+            // wait on the signal, so a fake clock moves it. A release with nothing to do (a stale
+            // timer callback after Dispose, a wait cut at the one-millisecond floor or the
+            // maximum timer length, a post already handled) is harmless: the loop goes round, takes
+            // nothing and waits again, and Idle is only ever too cautious meanwhile.
+            ITimer? timer = null;
             try
             {
-                await _wake.WaitAsync(waitMs, ct).ConfigureAwait(false);
+                if (next is long d)
+                {
+                    TimeSpan due = TimeSpan.FromMilliseconds(Math.Clamp(d - now, 1, int.MaxValue));
+                    timer = _time.CreateTimer(_ => _wake.Release(), null, due, Timeout.InfiniteTimeSpan);
+                    lock (_gate)
+                    {
+                        // The clock may have passed the deadline since it was read above.
+                        if (d <= Now)
+                        {
+                            _wake.Release();
+                        }
+                    }
+                }
+
+                lock (_gate)
+                {
+                    _waiting = true;
+                }
+
+                Waiting?.Invoke(next);
+                await _wake.WaitAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 return;
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _waiting = false;
+                }
+
+                timer?.Dispose();
             }
         }
     }
