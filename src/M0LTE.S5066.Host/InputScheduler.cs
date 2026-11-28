@@ -69,6 +69,31 @@ internal sealed class InputScheduler
     }
 
     /// <summary>
+    /// True when <see cref="TakeNext"/> at <paramref name="now"/> would return an input: any queued
+    /// input, or a running timer whose deadline is at or before <paramref name="now"/>. Changes nothing.
+    /// </summary>
+    public bool HasPending(long now)
+    {
+        foreach (Queue<CoreInput> q in _queues)
+        {
+            if (q.Count > 0)
+            {
+                return true;
+            }
+        }
+
+        foreach ((long deadline, _) in _timers.Values)
+        {
+            if (deadline <= now)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Takes the next input due at or before <paramref name="now"/>, or returns null and gives
     /// the deadline of the next timer (null when none runs) so the caller knows how long to sleep.
     /// </summary>
